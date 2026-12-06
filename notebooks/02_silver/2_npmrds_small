@@ -1,0 +1,458 @@
+# bronze to silver - convert raw to parquet
+
+# ==============================================================
+# TCAMPO CMP ETL
+# GCS BRONZE -> GCS SILVER
+# Passenger + Truck + Shapefiles
+# ==============================================================
+
+import os
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+import geopandas as gpd
+from google.cloud import storage
+
+# ==============================================================
+# 1. CONFIGURATION
+# ==============================================================
+
+PROJECT_ID = "tcampo-cmp"
+BUCKET_NAME = "cmp-report"
+
+BRONZE = "cmp_etl_zak/bronze"
+SILVER = "cmp_etl_zak/silver"
+
+# --------------------------------------------------------------
+# Passenger and Truck settings
+# --------------------------------------------------------------
+
+KEEP_COLUMNS = None
+ROUND_DECIMALS = None
+SKIP_EXISTING = True
+
+CSV_CONFIG = {
+    "pass": {
+        "input": f"{BRONZE}/1_raw_pass/",
+        "output": f"{SILVER}/1_raw_pass/"
+    },
+
+    "truck": {
+        "input": f"{BRONZE}/2_raw_truck/",
+        "output": f"{SILVER}/2_raw_truck/"
+    }
+}
+
+# --------------------------------------------------------------
+# Shapefile settings
+# --------------------------------------------------------------
+
+SHAPE_CONFIG = {
+    "input": f"{BRONZE}/3_shapefiles/",
+    "output": f"{SILVER}/3_shapefiles/"
+}
+
+SHAPE_KEEP_COLUMNS = None
+
+SIMPLIFY_TOLERANCE = None
+
+COMPRESSION = "zstd"
+COMPRESSION_LEVEL = 15
+
+# ==============================================================
+# 2. CONNECT TO GOOGLE CLOUD STORAGE
+# ==============================================================
+
+client = storage.Client(project=PROJECT_ID)
+bucket = client.bucket(BUCKET_NAME)
+
+print("=" * 65)
+print("TCAMPO CMP ETL: BRONZE -> SILVER")
+print("=" * 65)
+
+# ==============================================================
+# 3. HELPER FUNCTION: OPTIMIZE DATA TYPES
+# ==============================================================
+
+def optimize_dataframe(df):
+
+    # Downcast integers
+    for col in df.select_dtypes(include=["int64"]).columns:
+        df[col] = pd.to_numeric(
+            df[col],
+            downcast="integer"
+        )
+
+    # Downcast floats
+    for col in df.select_dtypes(include=["float64"]).columns:
+
+        if ROUND_DECIMALS is not None:
+            df[col] = df[col].round(ROUND_DECIMALS)
+
+        df[col] = pd.to_numeric(
+            df[col],
+            downcast="float"
+        )
+
+    # Convert low-cardinality text columns to category
+    for col in df.select_dtypes(
+        include=["object", "string"]
+    ).columns:
+
+        if df[col].nunique(dropna=False) / max(len(df), 1) < 0.5:
+            df[col] = df[col].astype("category")
+
+    return df
+
+
+# ==============================================================
+# 4. PROCESS PASSENGER AND TRUCK CSV FILES
+# ==============================================================
+
+def process_csv_files(dataset_name, config):
+
+    input_prefix = config["input"]
+    output_prefix = config["output"]
+
+    total_files = 0
+    total_before = 0
+    total_after = 0
+    skipped_files = 0
+
+    print("\n" + "=" * 65)
+    print(f"PROCESSING: {dataset_name.upper()}")
+    print("=" * 65)
+
+    blobs = list(
+        client.list_blobs(
+            BUCKET_NAME,
+            prefix=input_prefix
+        )
+    )
+
+    csv_blobs = sorted([
+        blob for blob in blobs
+        if blob.name.lower().endswith(".csv")
+    ], key=lambda x: x.name)
+
+    print(f"CSV files found: {len(csv_blobs)}")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        temp_dir = Path(temp_dir)
+
+        for blob in csv_blobs:
+
+            relative_name = blob.name[len(input_prefix):]
+
+            output_name = str(
+                Path(relative_name).with_suffix(".parquet")
+            ).replace("\\", "/")
+
+            output_gcs_path = output_prefix + output_name
+
+            output_blob = bucket.blob(output_gcs_path)
+
+            # Skip existing output
+            if SKIP_EXISTING and output_blob.exists():
+                print(f"SKIP (exists): {relative_name}")
+                skipped_files += 1
+                continue
+
+            local_csv = temp_dir / "input.csv"
+            local_parquet = temp_dir / "output.parquet"
+
+            before_bytes = blob.size or 0
+
+            try:
+
+                # Download CSV from Bronze
+                blob.download_to_filename(str(local_csv))
+
+                # Read CSV
+                try:
+                    df = pd.read_csv(
+                        local_csv,
+                        usecols=KEEP_COLUMNS,
+                        low_memory=False
+                    )
+
+                except pd.errors.EmptyDataError:
+                    print(f"SKIP (empty): {relative_name}")
+                    skipped_files += 1
+                    continue
+
+                # Optimize data types
+                df = optimize_dataframe(df)
+
+                # Convert to Parquet
+                df.to_parquet(
+                    local_parquet,
+                    engine="pyarrow",
+                    compression="zstd",
+                    index=False
+                )
+
+                # Upload Parquet to Silver
+                output_blob.upload_from_filename(
+                    str(local_parquet),
+                    timeout=600
+                )
+
+                after_bytes = local_parquet.stat().st_size
+
+                total_files += 1
+                total_before += before_bytes
+                total_after += after_bytes
+
+                print(
+                    f"SUCCESS: {relative_name}\n"
+                    f"  CSV: {before_bytes / (1024**2):.2f} MB\n"
+                    f"  Parquet: {after_bytes / (1024**2):.2f} MB\n"
+                    f"  GCS: {output_gcs_path}"
+                )
+
+                local_csv.unlink(missing_ok=True)
+                local_parquet.unlink(missing_ok=True)
+
+            except Exception as e:
+
+                print(f"ERROR: {relative_name} -> {e}")
+
+    print("\n" + "-" * 65)
+    print(f"{dataset_name.upper()} SUMMARY")
+    print("-" * 65)
+
+    print(f"Files processed: {total_files}")
+    print(f"Files skipped: {skipped_files}")
+    print(f"Total before: {total_before / (1024**2):.2f} MB")
+    print(f"Total after : {total_after / (1024**2):.2f} MB")
+
+    return {
+        "dataset": dataset_name,
+        "files": total_files,
+        "skipped": skipped_files,
+        "before": total_before,
+        "after": total_after
+    }
+
+
+# ==============================================================
+# 5. PROCESS SHAPEFILES
+# ==============================================================
+
+def process_shapefiles():
+
+    input_prefix = SHAPE_CONFIG["input"]
+    output_prefix = SHAPE_CONFIG["output"]
+
+    total_files = 0
+    total_before = 0
+    total_after = 0
+    skipped_files = 0
+
+    print("\n" + "=" * 65)
+    print("PROCESSING: SHAPEFILES")
+    print("=" * 65)
+
+    blobs = list(
+        client.list_blobs(
+            BUCKET_NAME,
+            prefix=input_prefix
+        )
+    )
+
+    zip_blobs = sorted([
+        blob for blob in blobs
+        if blob.name.lower().endswith(".zip")
+    ], key=lambda x: x.name)
+
+    print(f"ZIP files found: {len(zip_blobs)}")
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        temp_dir = Path(temp_dir)
+
+        for blob in zip_blobs:
+
+            relative_name = blob.name[len(input_prefix):]
+
+            output_name = str(
+                Path(relative_name).with_suffix(".parquet")
+            ).replace("\\", "/")
+
+            output_gcs_path = output_prefix + output_name
+
+            output_blob = bucket.blob(output_gcs_path)
+
+            # Skip existing output
+            if SKIP_EXISTING and output_blob.exists():
+                print(f"SKIP (exists): {relative_name}")
+                skipped_files += 1
+                continue
+
+            local_zip = temp_dir / "input.zip"
+            local_parquet = temp_dir / "output.parquet"
+
+            before_bytes = blob.size or 0
+
+            try:
+
+                # Download ZIP from Bronze
+                blob.download_to_filename(str(local_zip))
+
+                # Read shapefile
+                gdf = gpd.read_file(
+                    f"zip://{local_zip}"
+                )
+
+                # Keep selected columns
+                if SHAPE_KEEP_COLUMNS is not None:
+
+                    cols = list(dict.fromkeys([
+                        *SHAPE_KEEP_COLUMNS,
+                        "geometry"
+                    ]))
+
+                    gdf = gdf[
+                        [c for c in cols if c in gdf.columns]
+                    ]
+
+                # Optional geometry simplification
+                if SIMPLIFY_TOLERANCE is not None:
+
+                    gdf["geometry"] = gdf.geometry.simplify(
+                        SIMPLIFY_TOLERANCE,
+                        preserve_topology=True
+                    )
+
+                # Optimize text columns
+                for col in gdf.select_dtypes(
+                    include=["object", "string"]
+                ).columns:
+
+                    if gdf[col].nunique(
+                        dropna=False
+                    ) / max(len(gdf), 1) < 0.5:
+
+                        gdf[col] = gdf[col].astype("category")
+
+                # Convert to GeoParquet
+                gdf.to_parquet(
+                    local_parquet,
+                    engine="pyarrow",
+                    compression=COMPRESSION,
+                    compression_level=COMPRESSION_LEVEL,
+                    index=False
+                )
+
+                # Upload GeoParquet to Silver
+                output_blob.upload_from_filename(
+                    str(local_parquet),
+                    timeout=600
+                )
+
+                after_bytes = local_parquet.stat().st_size
+
+                total_files += 1
+                total_before += before_bytes
+                total_after += after_bytes
+
+                print(
+                    f"SUCCESS: {relative_name}\n"
+                    f"  ZIP: {before_bytes / (1024**2):.2f} MB\n"
+                    f"  GeoParquet: {after_bytes / (1024**2):.2f} MB\n"
+                    f"  GCS: {output_gcs_path}"
+                )
+
+                local_zip.unlink(missing_ok=True)
+                local_parquet.unlink(missing_ok=True)
+
+            except Exception as e:
+
+                print(f"ERROR: {relative_name} -> {e}")
+
+    print("\n" + "-" * 65)
+    print("SHAPEFILES SUMMARY")
+    print("-" * 65)
+
+    print(f"Files processed: {total_files}")
+    print(f"Files skipped: {skipped_files}")
+    print(f"Total before: {total_before / (1024**2):.2f} MB")
+    print(f"Total after : {total_after / (1024**2):.2f} MB")
+
+    return {
+        "dataset": "shapefiles",
+        "files": total_files,
+        "skipped": skipped_files,
+        "before": total_before,
+        "after": total_after
+    }
+
+
+# ==============================================================
+# 6. RUN COMPLETE ETL PIPELINE
+# ==============================================================
+
+results = []
+
+# Passenger
+results.append(
+    process_csv_files(
+        "pass",
+        CSV_CONFIG["pass"]
+    )
+)
+
+# Truck
+results.append(
+    process_csv_files(
+        "truck",
+        CSV_CONFIG["truck"]
+    )
+)
+
+# Shapefiles
+results.append(
+    process_shapefiles()
+)
+
+
+# ==============================================================
+# 7. FINAL ETL SUMMARY
+# ==============================================================
+
+summary = pd.DataFrame(results)
+
+total_files = summary["files"].sum()
+total_skipped = summary["skipped"].sum()
+total_before = summary["before"].sum()
+total_after = summary["after"].sum()
+
+print("\n" + "=" * 65)
+print("TCAMPO CMP ETL COMPLETE")
+print("=" * 65)
+
+print(f"Total files processed: {total_files}")
+print(f"Total files skipped: {total_skipped}")
+
+print(
+    f"Total Bronze size: "
+    f"{total_before / (1024**3):.2f} GB"
+)
+
+print(
+    f"Total Silver size: "
+    f"{total_after / (1024**3):.2f} GB"
+)
+
+if total_before > 0:
+
+    reduction = (
+        1 - total_after / total_before
+    ) * 100
+
+    print(f"Storage reduction: {reduction:.2f}%")
+
+print("\nETL completed.")
