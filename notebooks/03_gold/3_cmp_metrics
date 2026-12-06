@@ -1,0 +1,953 @@
+#%pip install gcsfs google-cloud-storage pandas numpy geopandas pyarrow
+# =============================================================================
+# NPMRDS MULTI-YEAR PIPELINE
+# GCS SILVER INPUTS -> GCS SILVER 4_OUTPUT
+# =============================================================================
+
+import re
+import posixpath
+import pandas as pd
+import numpy as np
+import geopandas as gpd
+import gcsfs
+
+# =============================================================================
+# 1. CONFIGURATION
+# =============================================================================
+
+PROJECT_ID = "tcampo-cmp"
+BUCKET_NAME = "cmp-report"
+
+# GCS Silver folders
+BASE_DIR = f"{BUCKET_NAME}/cmp_etl_zak/silver"
+
+PASS_DIR = f"{BASE_DIR}/1_raw_pass"
+TRUCK_DIR = f"{BASE_DIR}/2_raw_truck"
+SHAPE_DIR = f"{BASE_DIR}/3_shapefiles"
+
+# GCS Silver output folder
+FINAL_OUT_DIR = f"{BASE_DIR}/4_output"
+
+# Final output file
+FINAL_OUT_FILE = (
+    f"{FINAL_OUT_DIR}/NPMRDS_Final_Spatial_Output.parquet"
+)
+
+# Connect to GCS
+fs = gcsfs.GCSFileSystem(project=PROJECT_ID)
+
+print("GCS connection initialized.")
+print(f"Project: {PROJECT_ID}")
+print(f"Bucket: {BUCKET_NAME}")
+print(f"Output: gs://{FINAL_OUT_FILE}")
+
+
+# =============================================================================
+# 2. HELPER FUNCTIONS
+# =============================================================================
+
+def prep_probe(df):
+
+    df = df.copy()
+
+    df["measurement_tstamp"] = pd.to_datetime(
+        df["measurement_tstamp"]
+    )
+
+    df["wday"] = df["measurement_tstamp"].dt.weekday
+    df["hour"] = df["measurement_tstamp"].dt.hour
+
+    df = df.rename(columns={
+        "travel_time_seconds": "TTSecs",
+        "reference_speed": "RefSpd"
+    })
+
+    return df
+
+
+def calc_tt_quantiles(df, tt_probs, sp_probs):
+
+    agg_dict = {}
+
+    for col, p in tt_probs.items():
+
+        agg_dict[col] = pd.NamedAgg(
+            column="TTSecs",
+            aggfunc=lambda x, prob=p: x.quantile(prob)
+        )
+
+    for col, p in sp_probs.items():
+
+        agg_dict[col] = pd.NamedAgg(
+            column="speed",
+            aggfunc=lambda x, prob=p: x.quantile(prob)
+        )
+
+    agg_dict["rspq50"] = pd.NamedAgg(
+        column="RefSpd",
+        aggfunc=lambda x: (
+            x.quantile(0.5) if x.notna().any() else np.nan
+        )
+    )
+
+    return (
+        df.groupby("tmc_code")
+        .agg(**agg_dict)
+        .reset_index()
+    )
+
+
+def merge_periods(
+    base_df,
+    period_dfs,
+    period_names,
+    year,
+    is_truck=False
+):
+
+    result = base_df.copy()
+    result["tmc"] = result["tmc"].astype(str)
+
+    for pdf, pname in zip(period_dfs, period_names):
+
+        pdf = pdf.copy()
+        pdf["tmc_code"] = pdf["tmc_code"].astype(str)
+
+        if is_truck:
+
+            rename_map = {
+                "ttq50": f"TTT_{pname}50PCT",
+                "ttq95": f"TTT_{pname}95PCT",
+                "spq50": f"TR{pname}SPD50",
+                "spq95": f"TR{pname}SPD95",
+                "rspq50": f"TR{pname}RSPD50"
+            }
+
+        else:
+
+            rename_map = {
+                "ttq50": f"TT_{pname}50PCT",
+                "ttq80": f"TT_{pname}80PCT",
+                "ttq95": f"TT_{pname}95PCT",
+                "spq50": f"TT{pname}SPD50",
+                "spq80": f"TT{pname}SPD80",
+                "spq95": f"TT{pname}SPD95",
+                "rspq50": f"TT{pname}RSPD50"
+            }
+
+        valid_map = {
+            k: v for k, v in rename_map.items()
+            if k in pdf.columns
+        }
+
+        pdf = (
+            pdf[["tmc_code"] + list(valid_map.keys())]
+            .rename(columns=valid_map)
+        )
+
+        result = result.merge(
+            pdf,
+            left_on="tmc",
+            right_on="tmc_code",
+            how="left"
+        )
+
+        result = result.drop(
+            columns=["tmc_code"],
+            errors="ignore"
+        )
+
+        if is_truck:
+
+            result[f"TTTR_{pname}"] = (
+                result[f"TTT_{pname}95PCT"]
+                /
+                result[f"TTT_{pname}50PCT"].replace(0, np.nan)
+            ).round(2)
+
+        else:
+
+            result[f"LOTTR_{pname}"] = (
+                result[f"TT_{pname}80PCT"]
+                /
+                result[f"TT_{pname}50PCT"].replace(0, np.nan)
+            ).round(2)
+
+            result[f"LOTTR_{pname}_95"] = (
+                result[f"TT_{pname}95PCT"]
+                /
+                result[f"TT_{pname}50PCT"].replace(0, np.nan)
+            ).round(2)
+
+    result["yr"] = year
+
+    return result
+
+
+def apply_classifications(df):
+
+    cong_labels = [
+        "Less Congested",
+        "Congested",
+        "Highly Congested"
+    ]
+
+    rel_labels = [
+        "Highly Reliable",
+        "Reliable",
+        "Less Reliable"
+    ]
+
+    # LOTTR classifications
+    lottr_cols = [
+        "LOTTR_AMP",
+        "LOTTR_MIDD",
+        "LOTTR_PMP",
+        "LOTTR_WE"
+    ]
+
+    for col in lottr_cols:
+
+        if col in df.columns:
+
+            df[f"{col}_CAT"] = pd.cut(
+                df[col],
+                bins=[-np.inf, 1.20, 1.50, np.inf],
+                labels=cong_labels
+            )
+
+    # LOTTR 95th percentile classifications
+    lottr_95_cols = [
+        "LOTTR_AMP_95",
+        "LOTTR_MIDD_95",
+        "LOTTR_PMP_95"
+    ]
+
+    for col in lottr_95_cols:
+
+        if col in df.columns:
+
+            df[f"{col}_CAT"] = pd.cut(
+                df[col],
+                bins=[-np.inf, 1.20, 1.50, np.inf],
+                labels=rel_labels
+            )
+
+    # Travel time reliability classifications
+    tt95_cols = [
+        "TT_AMP95PCT",
+        "TT_MIDD95PCT",
+        "TT_PMP95PCT",
+        "TT_WE95PCT"
+    ]
+
+    for col in tt95_cols:
+
+        if col in df.columns:
+
+            period = (
+                col.replace("TT_", "")
+                .replace("95PCT", "")
+            )
+
+            p50_col = f"TT_{period}50PCT"
+
+            if p50_col in df.columns:
+
+                ratio = (
+                    df[col]
+                    /
+                    df[p50_col].replace(0, np.nan)
+                )
+
+                df[f"{col}_CAT"] = pd.cut(
+                    ratio,
+                    bins=[-np.inf, 1.20, 1.50, np.inf],
+                    labels=rel_labels
+                )
+
+    # TTTR classifications
+    tttr_cols = [
+        "TTTR_AMP",
+        "TTTR_MIDD",
+        "TTTR_PMP",
+        "TTTR_WE",
+        "TTTR_OVN"
+    ]
+
+    for col in tttr_cols:
+
+        if col in df.columns:
+
+            df[f"{col}_CAT"] = pd.cut(
+                df[col],
+                bins=[-np.inf, 1.20, 1.50, np.inf],
+                labels=rel_labels
+            )
+
+    return df
+
+
+def build_final_export(tt_table, trk_table, year):
+
+    t1 = tt_table.copy()
+    t2 = trk_table.copy()
+
+    t1["tmc"] = t1["tmc"].astype(str)
+    t2["tmc"] = t2["tmc"].astype(str)
+
+    export = t1.merge(
+        t2,
+        on="tmc",
+        how="outer",
+        suffixes=("", "_trk")
+    )
+
+    export["TMC"] = export["tmc"].astype(str)
+
+    export["DIR_AADT"] = export["dir_aadt"].round(0)
+
+    phed_terms = [
+
+        export["TTT_AMP95PCT"].fillna(0)
+        - export["TTT_AMP50PCT"].fillna(0),
+
+        export["TTT_PMP95PCT"].fillna(0)
+        - export["TTT_PMP50PCT"].fillna(0),
+
+        export["TTT_MIDD95PCT"].fillna(0)
+        - export["TTT_MIDD50PCT"].fillna(0),
+
+        export["TTT_WE95PCT"].fillna(0)
+        - export["TTT_WE50PCT"].fillna(0),
+
+        export["TTT_OVN95PCT"].fillna(0)
+        - export["TTT_OVN50PCT"].fillna(0)
+    ]
+
+    total_excess = sum(phed_terms)
+
+    export["PHED"] = (
+        1.7
+        * export["DIR_AADT"].fillna(0)
+        * total_excess
+        / 3600
+        * export["nhs_pct"].fillna(0)
+        / 100
+    ).round(3)
+
+    export["Year_Record"] = year
+
+    export = export.rename(columns={
+        "f_system": "F_System",
+        "faciltype": "Facility_Type",
+        "nhs": "NHS"
+    })
+
+    if "miles" in export.columns:
+
+        export["Miles"] = export["miles"].round(3)
+
+    elif "length" in export.columns:
+
+        export["Miles"] = export["length"].round(3)
+
+    export = apply_classifications(export)
+
+    selected_cols = [
+
+        "Year_Record",
+        "TMC",
+        "Miles",
+        "F_System",
+        "Facility_Type",
+        "NHS",
+
+        "LOTTR_AMP",
+        "LOTTR_AMP_CAT",
+        "LOTTR_MIDD",
+        "LOTTR_MIDD_CAT",
+        "LOTTR_PMP",
+        "LOTTR_PMP_CAT",
+        "LOTTR_WE",
+        "LOTTR_WE_CAT",
+
+        "LOTTR_AMP_95",
+        "LOTTR_AMP_95_CAT",
+        "LOTTR_MIDD_95",
+        "LOTTR_MIDD_95_CAT",
+        "LOTTR_PMP_95",
+        "LOTTR_PMP_95_CAT",
+
+        "TT_AMP95PCT",
+        "TT_AMP95PCT_CAT",
+        "TT_MIDD95PCT",
+        "TT_MIDD95PCT_CAT",
+        "TT_PMP95PCT",
+        "TT_PMP95PCT_CAT",
+        "TT_WE95PCT",
+        "TT_WE95PCT_CAT",
+
+        "TTTR_AMP",
+        "TTTR_AMP_CAT",
+        "TTTR_MIDD",
+        "TTTR_MIDD_CAT",
+        "TTTR_PMP",
+        "TTTR_PMP_CAT",
+        "TTTR_WE",
+        "TTTR_WE_CAT",
+        "TTTR_OVN",
+        "TTTR_OVN_CAT",
+
+        "PHED"
+    ]
+
+    for c in selected_cols:
+
+        if c not in export.columns:
+            export[c] = np.nan
+
+    return (
+        export[selected_cols]
+        .sort_values("TMC")
+    )
+
+
+# =============================================================================
+# 3. DETECT AVAILABLE YEARS IN GCS
+# =============================================================================
+
+print("\n" + "=" * 60)
+print("DETECTING PASSENGER DATASETS IN GCS")
+print("=" * 60)
+
+pass_files = fs.glob(
+    f"{PASS_DIR}/pass_*.parquet"
+)
+
+years = []
+
+for f in pass_files:
+
+    filename = posixpath.basename(f)
+
+    match = re.search(
+        r"pass_(\d{4})\.parquet$",
+        filename
+    )
+
+    if match:
+        years.append(int(match.group(1)))
+
+years = sorted(set(years))
+
+print(f"Found dataset years: {years}")
+
+if not years:
+
+    raise FileNotFoundError(
+        f"No pass_YYYY.parquet files found in gs://{PASS_DIR}"
+    )
+
+
+# =============================================================================
+# 4. PROCESS NPMRDS DATA BY YEAR
+# =============================================================================
+
+all_years_exports = []
+
+for yr in years:
+
+    print("\n" + "=" * 60)
+    print(f"PROCESSING NPMRDS DATA YEAR: {yr}")
+    print("=" * 60)
+
+    pass_file = f"{PASS_DIR}/pass_{yr}.parquet"
+    trk_file = f"{TRUCK_DIR}/{yr}trk.parquet"
+
+    tmc_file = (
+        f"{PASS_DIR}/TMC_Identification-{yr}pass.parquet"
+    )
+
+    if not fs.exists(tmc_file):
+
+        tmc_file = (
+            f"{TRUCK_DIR}/TMC_Identification-{yr}trk.parquet"
+        )
+
+    if not fs.exists(tmc_file):
+
+        print(f"No TMC reference found for {yr}. Skipping.")
+        continue
+
+    if not fs.exists(pass_file) or not fs.exists(trk_file):
+
+        print(f"Missing passenger or truck file for {yr}. Skipping.")
+        continue
+
+    # Read passenger data from GCS
+    print(f"Loading passenger data for {yr}...")
+
+    with fs.open(pass_file, "rb") as f:
+        tt_df = pd.read_parquet(f, engine="pyarrow")
+
+    # Read truck data from GCS
+    print(f"Loading truck data for {yr}...")
+
+    with fs.open(trk_file, "rb") as f:
+        trk_df = pd.read_parquet(f, engine="pyarrow")
+
+    # Read TMC reference from GCS
+    print(f"Loading TMC reference for {yr}...")
+
+    with fs.open(tmc_file, "rb") as f:
+        tmc_ref = pd.read_parquet(f, engine="pyarrow")
+
+    print(f"Passenger rows: {len(tt_df):,}")
+    print(f"Truck rows: {len(trk_df):,}")
+    print(f"TMC rows: {len(tmc_ref):,}")
+
+    tt_df = prep_probe(tt_df)
+    trk_df = prep_probe(trk_df)
+
+    is_weekday = lambda d: d["wday"].between(0, 4)
+    is_weekend = lambda d: d["wday"].isin([5, 6])
+
+    # Passenger periods
+    ttam = tt_df[
+        is_weekday(tt_df)
+        & tt_df["hour"].between(6, 9)
+    ]
+
+    ttmid = tt_df[
+        is_weekday(tt_df)
+        & tt_df["hour"].between(10, 15)
+    ]
+
+    ttpm = tt_df[
+        is_weekday(tt_df)
+        & tt_df["hour"].between(16, 19)
+    ]
+
+    ttwkend = tt_df[
+        is_weekend(tt_df)
+        & tt_df["hour"].between(6, 19)
+    ]
+
+    # Truck periods
+    trkam = trk_df[
+        is_weekday(trk_df)
+        & trk_df["hour"].between(6, 9)
+    ]
+
+    trkmid = trk_df[
+        is_weekday(trk_df)
+        & trk_df["hour"].between(10, 15)
+    ]
+
+    trkpm = trk_df[
+        is_weekday(trk_df)
+        & trk_df["hour"].between(16, 19)
+    ]
+
+    trkwkend = trk_df[
+        is_weekend(trk_df)
+        & trk_df["hour"].between(6, 19)
+    ]
+
+    trknite = trk_df[
+        is_weekday(trk_df)
+        & ~trk_df["hour"].between(6, 19)
+    ]
+
+    # Passenger quantiles
+    pass_quantiles = {
+        "ttq50": 0.5,
+        "ttq80": 0.8,
+        "ttq95": 0.95
+    }
+
+    pass_spd_quantiles = {
+        "spq50": 0.5,
+        "spq80": 0.8,
+        "spq95": 0.95
+    }
+
+    ttamq = calc_tt_quantiles(ttam, pass_quantiles, pass_spd_quantiles)
+    ttmidq = calc_tt_quantiles(ttmid, pass_quantiles, pass_spd_quantiles)
+    ttpmq = calc_tt_quantiles(ttpm, pass_quantiles, pass_spd_quantiles)
+    ttwkendq = calc_tt_quantiles(ttwkend, pass_quantiles, pass_spd_quantiles)
+
+    # Truck quantiles
+    truck_tt_quantiles = {
+        "ttq50": 0.5,
+        "ttq95": 0.95
+    }
+
+    truck_spd_quantiles = {
+        "spq50": 0.5,
+        "spq95": 0.95
+    }
+
+    trkamq = calc_tt_quantiles(trkam, truck_tt_quantiles, truck_spd_quantiles)
+    trkmidq = calc_tt_quantiles(trkmid, truck_tt_quantiles, truck_spd_quantiles)
+    trkpmq = calc_tt_quantiles(trkpm, truck_tt_quantiles, truck_spd_quantiles)
+    trkwkendq = calc_tt_quantiles(trkwkend, truck_tt_quantiles, truck_spd_quantiles)
+    trkniteq = calc_tt_quantiles(trknite, truck_tt_quantiles, truck_spd_quantiles)
+
+    # Merge passenger periods
+    VWH_TTPM3 = merge_periods(
+        tmc_ref,
+        [ttamq, ttmidq, ttpmq, ttwkendq],
+        ["AMP", "MIDD", "PMP", "WE"],
+        yr,
+        is_truck=False
+    )
+
+    for col in VWH_TTPM3.columns:
+
+        if any(x in col for x in ["TT_", "SPD", "RSPD"]):
+            VWH_TTPM3[col] = VWH_TTPM3[col].round(0)
+
+    # Merge truck periods
+    VWH_TrkPM3 = merge_periods(
+        tmc_ref,
+        [trkamq, trkmidq, trkpmq, trkniteq, trkwkendq],
+        ["AMP", "MIDD", "PMP", "OVN", "WE"],
+        yr,
+        is_truck=True
+    )
+
+    for col in VWH_TrkPM3.columns:
+
+        if any(x in col for x in ["TTT_", "SPD", "RSPD"]):
+            VWH_TrkPM3[col] = VWH_TrkPM3[col].round(0)
+
+    # AADT calculation
+    HIN_TTPM3 = VWH_TTPM3.copy()
+
+    HIN_TTPM3["dir_aadt"] = np.where(
+        HIN_TTPM3["faciltype"] == 2,
+        HIN_TTPM3["aadt"] / 2,
+        HIN_TTPM3["aadt"]
+    )
+
+    HIN_TRKPM3 = VWH_TrkPM3.copy()
+
+    # Build final year export
+    yearly_export = build_final_export(
+        HIN_TTPM3,
+        HIN_TRKPM3,
+        yr
+    )
+
+    all_years_exports.append(yearly_export)
+
+    print(f"Completed {yr}: {len(yearly_export):,} records")
+
+
+# =============================================================================
+# 5. COMBINE ALL YEARS
+# =============================================================================
+
+if not all_years_exports:
+
+    raise RuntimeError(
+        "No NPMRDS metrics were processed. Check your GCS inputs."
+    )
+
+npmrds_export_df = pd.concat(
+    all_years_exports,
+    ignore_index=True
+)
+
+npmrds_export_df["Year_Record"] = (
+    npmrds_export_df["Year_Record"].astype(int)
+)
+
+npmrds_export_df["TMC"] = (
+    npmrds_export_df["TMC"].astype(str).str.strip()
+)
+
+npmrds_export_df = npmrds_export_df.sort_values(
+    ["Year_Record", "TMC"]
+)
+
+print("\nCombined NPMRDS metrics:")
+print(f"Total records: {len(npmrds_export_df):,}")
+print(
+    "Years:",
+    sorted(npmrds_export_df["Year_Record"].unique())
+)
+
+
+# =============================================================================
+# 6. LOAD SPATIAL GEOMETRIES FROM GCS
+# =============================================================================
+
+print("\n" + "=" * 60)
+print("LOADING SPATIAL GEOMETRIES")
+print("=" * 60)
+
+parquet_files = sorted(
+    fs.glob(f"{SHAPE_DIR}/*.parquet")
+)
+
+if not parquet_files:
+
+    raise FileNotFoundError(
+        f"No spatial Parquet files found in gs://{SHAPE_DIR}"
+    )
+
+gdf_list = []
+
+for p_file in parquet_files:
+
+    filename = posixpath.basename(p_file)
+
+    print(f"\nReading: {filename}")
+
+    year_match = re.search(r"(\d{4})", filename)
+
+    if not year_match:
+
+        print(f"Skipping {filename}: no year found.")
+        continue
+
+    extracted_year = int(year_match.group(1))
+
+    # Read GeoParquet through gcsfs
+    with fs.open(p_file, "rb") as f:
+        gdf = gpd.read_parquet(f)
+
+    # Identify TMC field
+    tmc_col = next(
+        (
+            c for c in gdf.columns
+            if c.lower() in ["tmc", "tmctype"]
+        ),
+        None
+    )
+
+    if tmc_col is None:
+
+        print(f"Skipping {filename}: no TMC column.")
+        continue
+
+    if tmc_col != "TMC":
+
+        gdf = gdf.rename(
+            columns={tmc_col: "TMC"}
+        )
+
+    gdf["TMC"] = (
+        gdf["TMC"].astype(str).str.strip()
+    )
+
+    # Identify Miles field
+    miles_col = next(
+        (
+            c for c in gdf.columns
+            if c.lower() in [
+                "miles",
+                "miles_len",
+                "length_mi",
+                "distance"
+            ]
+        ),
+        None
+    )
+
+    if miles_col:
+
+        gdf["Miles"] = (
+            pd.to_numeric(
+                gdf[miles_col],
+                errors="coerce"
+            ).round(3)
+        )
+
+    else:
+
+        if gdf.crs is None:
+
+            raise ValueError(
+                f"{filename} has no CRS. "
+                "Set its actual source CRS before calculating Miles."
+            )
+
+        gdf_proj = gdf.to_crs(epsg=3857)
+
+        gdf["Miles"] = (
+            gdf_proj.geometry.length / 1609.34
+        ).round(3)
+
+    if gdf.geometry.isna().all():
+
+        print(f"Skipping {filename}: no valid geometry.")
+        continue
+
+    if gdf.crs is None:
+
+        raise ValueError(
+            f"{filename} has no CRS. "
+            "Please assign the correct source CRS."
+        )
+
+    gdf["Year_Record"] = extracted_year
+
+    gdf_list.append(
+        gdf[
+            [
+                "Year_Record",
+                "TMC",
+                "Miles",
+                "geometry"
+            ]
+        ]
+    )
+
+    print(
+        f"Year: {extracted_year} | "
+        f"Spatial records: {len(gdf):,}"
+    )
+
+if not gdf_list:
+
+    raise RuntimeError(
+        "No spatial Parquet files were successfully loaded."
+    )
+
+
+# =============================================================================
+# 7. COMBINE SPATIAL GEOMETRIES
+# =============================================================================
+
+target_crs = gdf_list[0].crs
+
+gdf_list = [
+    gdf.to_crs(target_crs)
+    for gdf in gdf_list
+]
+
+combined_gdf = gpd.GeoDataFrame(
+    pd.concat(gdf_list, ignore_index=True),
+    geometry="geometry",
+    crs=target_crs
+)
+
+print("\nCombined spatial geometries:")
+print(f"Total records: {len(combined_gdf):,}")
+print(f"CRS: {combined_gdf.crs}")
+
+
+# =============================================================================
+# 8. JOIN METRICS WITH SPATIAL DATA
+# =============================================================================
+
+print("\n" + "=" * 60)
+print("JOINING NPMRDS METRICS WITH SPATIAL DATA")
+print("=" * 60)
+
+npmrds_export_df["TMC"] = (
+    npmrds_export_df["TMC"].astype(str).str.strip()
+)
+
+combined_gdf["TMC"] = (
+    combined_gdf["TMC"].astype(str).str.strip()
+)
+
+final_df = npmrds_export_df.merge(
+    combined_gdf,
+    on=["Year_Record", "TMC"],
+    how="left"
+)
+
+n_total = len(final_df)
+n_missing = final_df["geometry"].isna().sum()
+
+print(f"Final rows:                 {n_total:,}")
+print(f"Rows with matched geometry: {n_total - n_missing:,}")
+print(f"Rows with missing geometry: {n_missing:,}")
+
+final_gdf = gpd.GeoDataFrame(
+    final_df,
+    geometry="geometry",
+    crs=combined_gdf.crs
+)
+
+final_gdf_matched = final_gdf[
+    final_gdf.geometry.notna()
+].copy()
+
+final_gdf_unmatched = (
+    final_gdf[
+        final_gdf.geometry.isna()
+    ]
+    .drop(columns=["geometry"])
+    .copy()
+)
+
+
+# =============================================================================
+# 9. WRITE FINAL GEOPARQUET TO GCS SILVER/4_OUTPUT
+# =============================================================================
+
+print("\n" + "=" * 60)
+print("SAVING FINAL GEOPARQUET TO GCS")
+print("=" * 60)
+
+# Create the output folder prefix if needed
+fs.makedirs(FINAL_OUT_DIR, exist_ok=True)
+
+# Write using a GCS file handle
+with fs.open(FINAL_OUT_FILE, "wb") as f:
+
+    final_gdf_matched.to_parquet(
+        f,
+        index=False
+    )
+
+print("\nFINAL OUTPUT SAVED SUCCESSFULLY")
+
+print(f"gs://{FINAL_OUT_FILE}")
+
+
+# =============================================================================
+# 10. VERIFY OUTPUT
+# =============================================================================
+
+if fs.exists(FINAL_OUT_FILE):
+
+    output_size = fs.info(FINAL_OUT_FILE)["size"]
+
+    print("\nOutput verification:")
+    print(f"File exists: YES")
+    print(f"File size: {output_size / (1024 ** 2):,.2f} MB")
+
+else:
+
+    raise RuntimeError(
+        "Output file was not found after writing."
+    )
+
+
+# =============================================================================
+# 11. FINAL SUMMARY
+# =============================================================================
+
+print("\n" + "=" * 60)
+print("NPMRDS PIPELINE COMPLETED")
+print("=" * 60)
+
+print(f"Years processed: {len(years)}")
+print(f"Total metrics records: {len(npmrds_export_df):,}")
+print(f"Total spatial records: {len(combined_gdf):,}")
+print(f"Final joined records: {len(final_gdf):,}")
+print(f"Matched geometries: {len(final_gdf_matched):,}")
+print(f"Unmatched geometries: {len(final_gdf_unmatched):,}")
+
+print("\nGCS OUTPUT:")
+print(f"gs://{FINAL_OUT_FILE}")
+
+print("=" * 60)
